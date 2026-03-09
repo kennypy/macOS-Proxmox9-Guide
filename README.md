@@ -45,11 +45,13 @@ A comprehensive, step-by-step guide for installing and running macOS (Sonoma / S
 
 ### Supported macOS Versions
 
-| macOS Version | Status |
-|---------------|--------|
-| Ventura (13) | Fully supported |
-| Sonoma (14) | Fully supported |
-| Sequoia (15) | Supported (latest OpenCore required) |
+| macOS Version | Status | CPU Requirement |
+|---------------|--------|-----------------|
+| Ventura (13) | Fully supported | AVX2 (or SSE4.2 + CryptexFixup kext) |
+| Sonoma (14) | Supported (recommended) | AVX2 |
+| Sequoia (15) | Supported (latest OpenCore required) | AVX2 |
+
+> **Performance note:** macOS Sonoma (14) has known reduced VM performance compared to earlier versions. If performance is critical, consider Ventura (13) or Monterey (12).
 
 ---
 
@@ -62,7 +64,36 @@ apt update && apt full-upgrade -y
 reboot
 ```
 
-### 2. Verify IOMMU Support (required for passthrough)
+### 2. Enable `ignore_msrs` (Required)
+
+macOS accesses certain MSRs (Model Specific Registers) that KVM does not emulate. Without this, the VM will crash on boot with a kernel panic.
+
+```bash
+# Enable immediately
+echo 1 > /sys/module/kvm/parameters/ignore_msrs
+
+# Make persistent across reboots
+echo "options kvm ignore_msrs=Y" >> /etc/modprobe.d/kvm.conf
+update-initramfs -u -k all
+```
+
+### 3. Ensure TSC Stability (Multi-Core VMs)
+
+Since macOS Monterey, VMs with multiple cores may crash if the host's TSC (Timestamp Counter) is unreliable. In your BIOS:
+
+- **Disable** ErP mode
+- **Disable** all C-state power-saving modes
+
+Optionally add to your kernel parameters:
+
+```bash
+# In /etc/default/grub, append to GRUB_CMDLINE_LINUX_DEFAULT:
+clocksource=tsc tsc=reliable
+```
+
+Then run `update-grub && reboot`.
+
+### 4. Verify IOMMU Support (required for passthrough)
 
 If you plan to use GPU passthrough, ensure IOMMU is enabled.
 
@@ -91,7 +122,7 @@ Verify IOMMU is active:
 dmesg | grep -e DMAR -e IOMMU
 ```
 
-### 3. Load Required Kernel Modules
+### 5. Load Required Kernel Modules
 
 Add the VFIO modules (needed for passthrough):
 
@@ -149,7 +180,11 @@ mv BaseSystem.img /var/lib/vz/template/iso/BaseSystem.img
 
 ## Download OpenCore ISO
 
-Download the latest OpenCore ISO built for Proxmox/KVM from the [thenickdude/KVM-Opencore](https://github.com/thenickdude/KVM-Opencore/releases) releases page.
+You have two main options for OpenCore ISOs:
+
+### Option A: thenickdude/KVM-Opencore (Classic)
+
+Download the latest OpenCore ISO from the [thenickdude/KVM-Opencore](https://github.com/thenickdude/KVM-Opencore/releases) releases page.
 
 ```bash
 cd /var/lib/vz/template/iso/
@@ -158,6 +193,23 @@ gunzip OpenCore-v21.iso.gz
 ```
 
 > **Note:** Check for the latest release version — the URL above may be outdated. Visit the [releases page](https://github.com/thenickdude/KVM-Opencore/releases) for the newest version.
+
+### Option B: LongQT-sea/OpenCore-ISO (Recommended for PVE 9)
+
+The [LongQT OpenCore-ISO](https://github.com/LongQT-sea/OpenCore-ISO) project is specifically tested on Proxmox VE 9 and offers a simplified approach:
+
+- No OSK strings needed in QEMU args
+- No lengthy `-cpu` parameter flags
+- No OVMF patches or kernel patches required
+- Works on AMD hardware with full hypervisor access
+- Supports macOS 10.4 through the latest versions
+
+```bash
+cd /var/lib/vz/template/iso/
+# Download the latest release from https://github.com/LongQT-sea/OpenCore-ISO/releases
+```
+
+> **Important:** LongQT ISOs are true CD/DVD ISO images — do **not** change `media=cdrom` to `media=disk`.
 
 ---
 
@@ -186,7 +238,7 @@ gunzip OpenCore-v21.iso.gz
 | **CPU** | Type | `host` |
 | **Memory** | Memory | `8192` MB minimum (16384+ recommended) |
 | **Memory** | Ballooning | **Uncheck** (disable) |
-| **Network** | Model | `VMXNet3` |
+| **Network** | Model | `VMXNet3` (or `VirtIO` for macOS 11+) |
 
 3. **Do not start the VM yet.**
 
@@ -254,13 +306,33 @@ Add the following `args` line at the **top** of the file:
 args: -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc" -smbios type=2 -device usb-kbd,bus=ehci.0,port=2 -global nec-usb-xhci.msi=off -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -cpu host,kvm=on,vendor=GenuineIntel,+kvm_pv_unhalt,+kvm_pv_eoi,+hypervisor,+invtsc
 ```
 
-### For AMD CPUs
+### For AMD CPUs (macOS 12 and older)
 
 ```
 args: -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc" -smbios type=2 -device usb-kbd,bus=ehci.0,port=2 -global nec-usb-xhci.msi=off -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -cpu Penryn,kvm=on,vendor=GenuineIntel,+kvm_pv_unhalt,+kvm_pv_eoi,+hypervisor,+invtsc,+pcid,+ssse3,+sse4.2,+popcnt,+avx,+avx2,+aes,+fma,+fma4,+bmi1,+bmi2,+xsave,+xsaveopt,+rdrand,check
 ```
 
-> **Important:** For AMD, we must use `Penryn` as the CPU model and spoof the vendor as `GenuineIntel` because macOS does not natively support AMD CPUs.
+### For AMD CPUs (macOS 13 Ventura and newer)
+
+> **Important:** The `+kvm_pv_eoi` and `+kvm_pv_unhalt` flags can break booting on macOS 13+. Use this updated configuration instead:
+
+```
+args: -device isa-applesmc,osk="ourhardworkbythesewordsguardedpleasedontsteal(c)AppleComputerInc" -smbios type=2 -device usb-kbd,bus=ehci.0,port=2 -global nec-usb-xhci.msi=off -global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off -cpu Haswell-noTSX,vendor=GenuineIntel,+invtsc,+hypervisor,kvm=on,vmware-cpuid-freq=on
+```
+
+### Using LongQT OpenCore-ISO (Simplified)
+
+If you're using the LongQT OpenCore-ISO, you only need minimal CPU args:
+
+```bash
+# For AMD (macOS 13+):
+qm set 200 --args "-cpu Skylake-Client-v4,vendor=GenuineIntel"
+
+# For Intel:
+qm set 200 --args "-cpu Skylake-Client-v4,vendor=GenuineIntel"
+```
+
+> **Performance tip:** Using named CPU models like `Skylake-Client-v4` instead of `-cpu host` can be approximately **30% faster** in single-core and **44% faster** in multi-core workloads.
 
 ### Complete Example Configuration (200.conf)
 
@@ -474,14 +546,38 @@ qm set 200 --vga none
 
 You will need a physical monitor connected to the GPU, or use a dummy HDMI plug with a remote desktop solution like Parsec or AnyDesk.
 
+### 5. AMD Reset Bug Workaround (Navi GPUs)
+
+AMD Navi GPUs (RX 5xxx/6xxx series) suffer from a "reset bug" — the GPU doesn't properly reset when the VM shuts down, requiring a full host reboot before the VM can start again.
+
+Install the `vendor-reset` kernel module to fix this:
+
+```bash
+apt install -y dkms git pve-headers-$(uname -r)
+git clone https://github.com/gnif/vendor-reset.git
+cd vendor-reset
+dkms install .
+echo "vendor-reset" >> /etc/modules
+update-initramfs -u -k all
+reboot
+```
+
+After reboot, set the reset method for your GPU:
+
+```bash
+echo 'device_specific' > /sys/bus/pci/devices/0000:01:00.0/reset_method
+```
+
+> **Tip:** Also disable Resizable BAR / Smart Access Memory in your BIOS, as it can cause passthrough issues.
+
 ### Supported AMD GPUs
 
 | GPU Series | macOS Support | Notes |
 |------------|---------------|-------|
 | RX 460/470/480 | Ventura & older | Polaris — natively supported |
-| RX 560/570/580/590 | Up to Sonoma | Polaris — widely used, excellent support |
-| RX 5500/5600/5700 | Up to Sonoma | Navi (RDNA1) — supported via `agdpmod=pikera` |
-| RX 6600/6800/6900 | Up to Sequoia | Navi (RDNA2) — supported with recent OpenCore |
+| RX 560/570/580/590 | Up to Sonoma | Polaris — widely used, best compatibility |
+| RX 5500/5600/5700 | Up to Sonoma | Navi (RDNA1) — requires `agdpmod=pikera`, affected by reset bug |
+| RX 6600/6800/6900 | Up to Sequoia | Navi (RDNA2) — requires `vendor-reset` module |
 | RX 7000 series | Unsupported | RDNA3 — no macOS support |
 
 ---
@@ -526,19 +622,41 @@ Then add to the VM config args:
 
 ### Network Optimization
 
-- `VMXNet3` provides the best macOS compatibility
-- Alternatively, `virtio-net` works with additional kexts installed in OpenCore
-- For maximum throughput, consider PCIe network card passthrough
+- **macOS 11+ (Big Sur and newer):** Use `VirtIO` (`virtio-net`) for best performance — natively supported
+- **macOS 10.11–10.15:** Use `VMXNet3` for best compatibility
+- **macOS 10.10 and older:** Use `Intel E1000` (`e1000-82545em`)
+- Enable `vhost_net` kernel module to move networking from userspace to kernel for lower latency
+- Consider Jumbo Frames (MTU 9000) for better throughput
+- For maximum performance, consider PCIe network card passthrough
 
 ---
 
 ## Troubleshooting
 
+### Boot Loop at Apple Logo
+
+- **Cause:** `ignore_msrs` is not enabled on the host
+- **Fix:**
+  ```bash
+  echo 1 > /sys/module/kvm/parameters/ignore_msrs
+  echo "options kvm ignore_msrs=Y" >> /etc/modprobe.d/kvm.conf
+  ```
+
+### Stuck at "End SetConsoleMode"
+
+- **Cause:** Secure Boot / Pre-Enrolled keys are enabled
+- **Fix:** Recreate the EFI disk with "Pre-Enroll keys" **unchecked**
+
 ### macOS Installer Won't Boot
 
 - **Symptom:** Black screen or kernel panic after selecting the installer
 - **Fix:** Verify your `args` line is correct. Ensure the `osk` string is exact. Double-check CPU flags.
-- **AMD users:** Make sure you're using `Penryn` as the CPU model, not `host`.
+- **AMD users:** Make sure you're using the correct CPU model (`Penryn` for macOS 12-, `Haswell-noTSX` for macOS 13+).
+
+### Kernel Panic Every ~15 Minutes Under Load
+
+- **Cause:** Host CPU is oversubscribed; macOS is sensitive to scheduling latency
+- **Fix:** Add `vti=3` to macOS boot-args in OpenCore's `config.plist` (multiplies kernel timeouts by 8x). Also reduce CPU oversubscription on the host.
 
 ### "This copy of the Install macOS application is damaged"
 
@@ -584,6 +702,7 @@ Then add to the VM config args:
      - `SystemUUID`
      - `ROM` (use your network adapter's MAC address)
   4. Verify the serial is **not** a real Apple serial at [Apple's Check Coverage page](https://checkcoverage.apple.com)
+  5. **macOS 15 (Sequoia) and newer:** Also requires `VMHide.kext` in OpenCore for iServices to work
 
 ### VM Won't Start After Proxmox Upgrade
 
@@ -640,6 +759,10 @@ You can set up a Time Machine backup target via SMB share on your network for in
 - **[Proxmox Wiki — QEMU/KVM](https://pve.proxmox.com/wiki/Qemu/KVM_Virtual_Machines)** — Proxmox VM documentation
 - **[GenSMBIOS](https://github.com/corpnewt/GenSMBIOS)** — Serial number generator for iServices
 - **[OCAuxiliaryTools](https://github.com/ic005k/OCAuxiliaryTools)** — GUI tool for editing OpenCore config
+- **[LongQT-sea/OpenCore-ISO](https://github.com/LongQT-sea/OpenCore-ISO)** — Modern OpenCore ISOs tested on PVE 9
+- **[luchina-gabriel/OSX-PROXMOX](https://github.com/luchina-gabriel/OSX-PROXMOX)** — Automated macOS-on-Proxmox installer
+- **[gnif/vendor-reset](https://github.com/gnif/vendor-reset)** — AMD GPU reset bug workaround
+- **[Proxmox Wiki — PCI Passthrough](https://pve.proxmox.com/wiki/PCI_Passthrough)** — Official passthrough documentation
 
 ---
 
